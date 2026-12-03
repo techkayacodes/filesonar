@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pymupdf
@@ -95,4 +96,21 @@ def docx(
         document.core_properties.title = title
     path.parent.mkdir(parents=True, exist_ok=True)
     document.save(path)
+    return path
+
+
+def notebook(
+    path: Path,
+    cells: list[dict],
+    language: str | None = "python",
+) -> Path:
+    metadata = {"kernelspec": {"language": language}} if language else {}
+    payload = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": metadata,
+        "cells": cells,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
     return path

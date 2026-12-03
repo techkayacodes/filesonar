@@ -6,6 +6,10 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Jupyter notebooks (`.ipynb`) are now extracted and indexed: markdown and code cells are kept in order (along with short text outputs), while image and oversized outputs are skipped.
+
 ### Fixed
 
 - Google Drive sync no longer counts a file as moved when only its modified date

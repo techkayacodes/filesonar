@@ -1,7 +1,7 @@
 import pytest
 from conftest import FakeCaptioner, needs_tesseract
 from PIL import ExifTags, Image
-from samples import docx, encrypted_pdf, photo, scanned_pdf, text_image, text_pdf
+from samples import docx, encrypted_pdf, notebook, photo, scanned_pdf, text_image, text_pdf
 
 from filesonar.config import IndexConfig
 from filesonar.extract import ExtractionError, extract, kind_for
@@ -22,6 +22,7 @@ def full_text(extraction):
     [
         ("a.PDF", "pdf"),
         ("b.docx", "document"),
+        ("nb.ipynb", "document"),
         ("c.JPeG", "image"),
         ("d.md", "text"),
         ("e.exe", None),
@@ -117,7 +118,7 @@ def test_encrypted_pdf_is_not_read(tmp_path):
 
 
 def test_corrupt_files_raise_extraction_error(tmp_path):
-    for name in ("broken.pdf", "broken.docx", "broken.png"):
+    for name in ("broken.pdf", "broken.docx", "broken.png", "broken.ipynb"):
         p = tmp_path / name
         p.write_bytes(b"this is not really a " + name.encode())
         with pytest.raises(ExtractionError):
@@ -290,3 +291,82 @@ def test_camera_name(make, model, expected):
     from filesonar.extract import camera_name
 
     assert camera_name(make, model) == expected
+
+
+def test_ipynb_extracts_cells_in_order_and_skips_images_and_huge_outputs(tmp_path):
+    p = notebook(
+        tmp_path / "analysis.ipynb",
+        [
+            {
+                "cell_type": "markdown",
+                "source": ["# Solar Telemetry\n", "Summary of equinox irradiance readings."],
+            },
+            {
+                "cell_type": "code",
+                "source": ["def compute_albedo(flux):\n", "    return flux * 0.42\n"],
+                "outputs": [
+                    {"output_type": "stream", "text": ["albedo=0.42\n"]},
+                    {
+                        "output_type": "display_data",
+                        "data": {
+                            "image/png": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC",
+                            "text/plain": ["<Figure size 640x480>"],
+                        },
+                    },
+                    {
+                        "output_type": "stream",
+                        "text": ["oversized_noise " * 400],
+                    },
+                ],
+            },
+            {
+                "cell_type": "raw",
+                "source": ["raw cell ignored"],
+            },
+        ],
+    )
+    out = extract(p, IX)
+    assert out.kind == "document"
+    text_segments = [s.text for s in out.segments if s.source == "text"]
+    assert len(text_segments) == 2
+    assert "Solar Telemetry" in text_segments[0]
+    assert "equinox irradiance" in text_segments[0]
+    assert "compute_albedo" in text_segments[1]
+    assert "albedo=0.42" in text_segments[1]
+    combined = full_text(out)
+    assert "iVBORw0KGgo" not in combined
+    assert "oversized_noise" not in combined
+    assert "raw cell ignored" not in combined
+    assert "language: python" in out.details
+
+
+def test_ipynb_rejects_invalid_structure(tmp_path):
+    p = tmp_path / "not_a_notebook.ipynb"
+    p.write_text('{"metadata": {}}', encoding="utf-8")
+    with pytest.raises(ExtractionError, match="cells"):
+        extract(p, IX)
+
+
+def test_ipynb_found_by_markdown_and_code_words(home, indexer, db, embedder):
+    from filesonar.search import Searcher
+
+    notebook(
+        home / "notebooks/climate.ipynb",
+        [
+            {
+                "cell_type": "markdown",
+                "source": ["# Glaciology Notes\n", "Permafrost core measurements from Svalbard."],
+            },
+            {
+                "cell_type": "code",
+                "source": ["def estimate_meltwater_flux(temp):\n", "    return temp * 1.8\n"],
+                "outputs": [],
+            },
+        ],
+    )
+    assert indexer.run().added == 1
+    searcher = Searcher(db, embedder)
+    md_hits = searcher.search("permafrost svalbard")
+    code_hits = searcher.search("estimate_meltwater_flux")
+    assert md_hits and md_hits[0].path.endswith("climate.ipynb")
+    assert code_hits and code_hits[0].path.endswith("climate.ipynb")

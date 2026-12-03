@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import io
+import json
 import logging
 import os
 import shutil
@@ -60,6 +61,7 @@ PDF_EXTENSIONS = {".pdf"}
 DOCX_EXTENSIONS = {".docx"}
 # ZIP-based formats read by office.py: slides, spreadsheets, OpenDocument, books.
 OFFICE_EXTENSIONS = {".pptx", ".pptm", ".xlsx", ".xlsm", ".odt", ".ods", ".odp", ".epub"}
+NOTEBOOK_EXTENSIONS = {".ipynb"}
 HTML_EXTENSIONS = {".html", ".htm", ".xhtml"}
 
 SUPPORTED_EXTENSIONS = (
@@ -68,6 +70,7 @@ SUPPORTED_EXTENSIONS = (
     | PDF_EXTENSIONS
     | DOCX_EXTENSIONS
     | OFFICE_EXTENSIONS
+    | NOTEBOOK_EXTENSIONS
     | media.AUDIO_EXTENSIONS
     | media.VIDEO_EXTENSIONS
 )
@@ -102,7 +105,7 @@ def kind_for(path: Path) -> str | None:
     ext = path.suffix.lower()
     if ext in PDF_EXTENSIONS:
         return "pdf"
-    if ext in DOCX_EXTENSIONS or ext in OFFICE_EXTENSIONS:
+    if ext in DOCX_EXTENSIONS or ext in OFFICE_EXTENSIONS or ext in NOTEBOOK_EXTENSIONS:
         return "document"
     if ext in IMAGE_EXTENSIONS:
         return "image"
@@ -196,6 +199,89 @@ def extract_office(path: Path, data: bytes, cfg: IndexConfig) -> Extraction:
         else:
             segments = [Segment(_clean(t)) for _, t in parts if t]
             details = join_details(title=title, author=author)
+    if details:
+        segments.append(Segment(details, source="metadata"))
+    return Extraction(kind="document", segments=segments, details=details)
+
+
+# -- notebooks -------------------------------------------------------------
+
+# Skip cell outputs larger than this (base64 plots, giant tables, model logs).
+_MAX_IPYNB_OUTPUT_CHARS = 4096
+
+
+def _ipynb_text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(item for item in value if isinstance(item, str))
+    return ""
+
+
+def _ipynb_output_text(output: object) -> str:
+    if not isinstance(output, dict):
+        return ""
+    output_type = output.get("output_type")
+    if output_type == "stream":
+        text = _ipynb_text(output.get("text"))
+    elif output_type in ("execute_result", "display_data"):
+        data = output.get("data")
+        if not isinstance(data, dict):
+            return ""
+        # Skip outputs carrying images (plots, screenshots, embedded PNG/SVG/JPEG).
+        if any(isinstance(mime, str) and mime.startswith("image/") for mime in data):
+            return ""
+        text = _ipynb_text(data.get("text/plain"))
+    elif output_type == "error":
+        ename = _ipynb_text(output.get("ename"))
+        evalue = _ipynb_text(output.get("evalue"))
+        text = f"{ename}: {evalue}" if ename and evalue else ename or evalue
+    else:
+        return ""
+    if len(text) > _MAX_IPYNB_OUTPUT_CHARS:
+        return ""
+    return text
+
+
+def extract_ipynb(path: Path, data: bytes, cfg: IndexConfig) -> Extraction:
+    try:
+        notebook = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ExtractionError(f"invalid notebook JSON: {exc}") from exc
+    if not isinstance(notebook, dict) or not isinstance(notebook.get("cells"), list):
+        raise ExtractionError("invalid notebook structure: missing cells list")
+
+    segments: list[Segment] = []
+    for cell in notebook["cells"]:
+        if not isinstance(cell, dict):
+            continue
+        cell_type = cell.get("cell_type")
+        if cell_type not in ("markdown", "code"):
+            continue
+        parts: list[str] = []
+        source = _clean(_ipynb_text(cell.get("source")))
+        if source:
+            parts.append(source)
+        if cell_type == "code":
+            outputs = cell.get("outputs")
+            if isinstance(outputs, list):
+                for output in outputs:
+                    out_text = _clean(_ipynb_output_text(output))
+                    if out_text:
+                        parts.append(out_text)
+        if parts:
+            segments.append(Segment("\n".join(parts)))
+
+    metadata = notebook.get("metadata") if isinstance(notebook.get("metadata"), dict) else {}
+    kernelspec = metadata.get("kernelspec") if isinstance(metadata.get("kernelspec"), dict) else {}
+    lang_info = (
+        metadata.get("language_info") if isinstance(metadata.get("language_info"), dict) else {}
+    )
+    language = kernelspec.get("language") or lang_info.get("name")
+    details = join_details(
+        language=language if isinstance(language, str) else None,
+        cells=str(len(notebook["cells"])) if notebook["cells"] else None,
+    )
     if details:
         segments.append(Segment(details, source="metadata"))
     return Extraction(kind="document", segments=segments, details=details)
@@ -513,8 +599,11 @@ def extract(
         if kind == "pdf":
             return extract_pdf(path, data, cfg)
         if kind == "document":
-            if path.suffix.lower() in OFFICE_EXTENSIONS:
+            ext = path.suffix.lower()
+            if ext in OFFICE_EXTENSIONS:
                 return extract_office(path, data, cfg)
+            if ext in NOTEBOOK_EXTENSIONS:
+                return extract_ipynb(path, data, cfg)
             return extract_docx(path, data, cfg)
         if kind == "image":
             return extract_image(path, data, cfg, captioner)
