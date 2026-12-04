@@ -728,11 +728,70 @@ def test_cli_drive_sync_status_logout(drive_cli, fake, tmp_path, capsys):
     assert drive_cli("search", "alpha", "--source", "drive") == 0
     assert "Google Drive: My Drive/a.txt" in capsys.readouterr().out
     assert drive_cli("drive", "status") == 0
-    assert "indexed:     1 files" in capsys.readouterr().out
+    status_out = capsys.readouterr().out
+    assert "indexed:     1 files" in status_out
+    assert "full sync:" in status_out
     assert drive_cli("drive", "logout") == 0
     out = capsys.readouterr().out
     assert "1 Drive entries removed" in out and fake.revoked
     assert not (tmp_path / "data" / "drive-token.json").exists()
+
+
+def test_cli_drive_logout_when_revoke_fails(drive_cli, fake, tmp_path, monkeypatch, capsys):
+    fake.add("a.txt", b"alpha drive file")
+    token_file = tmp_path / "data" / "drive-token.json"
+    save_token(token_file, Token("c", "s", "refresh-1", "me@x"))
+    assert drive_cli("drive", "sync") == 0
+    capsys.readouterr()
+
+    db = Database(tmp_path / "data" / "index.sqlite3")
+    try:
+        db.set_meta("drive_share_folder", "folder-1")
+        assert len(db.all_paths("drive")) == 1
+        assert db.get_meta("drive_page_token") is not None
+        assert db.get_meta("drive_last_full") is not None
+    finally:
+        db.close()
+
+    def failing_revoke(self):
+        raise httpx.ConnectError("network unreachable")
+
+    monkeypatch.setattr(DriveClient, "revoke", failing_revoke)
+
+    assert drive_cli("drive", "logout") == 0
+    captured = capsys.readouterr()
+    assert "https://myaccount.google.com/permissions" in captured.err
+    assert not token_file.exists()
+
+    db = Database(tmp_path / "data" / "index.sqlite3")
+    try:
+        assert db.all_paths("drive") == []
+        for key in ("drive_page_token", "drive_last_full", "drive_share_folder"):
+            assert db.get_meta(key) is None
+    finally:
+        db.close()
+
+
+def test_cli_drive_logout_when_not_signed_in(drive_cli, monkeypatch, capsys):
+    def raise_not_signed_in(cls, data_dir):
+        raise NotSignedIn()
+
+    monkeypatch.setattr(DriveClient, "from_data_dir", classmethod(raise_not_signed_in))
+
+    assert drive_cli("drive", "logout") == 0
+    assert "not signed in" in capsys.readouterr().out
+
+
+def test_cli_drive_sync_disabled_returns_one(tmp_path, home, capsys):
+    from filesonar import cli
+
+    config = tmp_path / "disabled.toml"
+    config.write_text(
+        f'roots = ["{home.as_posix()}"]\ndata_dir = "{(tmp_path / "data").as_posix()}"\n'
+        f'outbox_dir = "{(tmp_path / "outbox").as_posix()}"\n[drive]\nenabled = false\n'
+    )
+    assert cli.main(["-c", str(config), "drive", "sync"]) == 1
+    assert "disabled" in capsys.readouterr().out
 
 
 def test_cli_login_again_reuses_the_saved_client(drive_cli, tmp_path, monkeypatch, capsys):
